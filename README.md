@@ -1,222 +1,146 @@
-# EstatePilot — AI-Powered Estate Agent Assistant
+# EstatePilot
 
-## Problem
+AI-powered copilot for UK estate agent consultants to triage inbound customer messages, match property listings, score leads, draft replies, and generate CRM follow-up notes with human-in-the-loop approval.
 
-UK estate agent consultants receive dozens of WhatsApp and email messages every day. Each message means manually finding the listing, analysing customer intent, drafting an appropriate reply, and logging notes in the CRM. That often takes 5–10 minutes per message, with a high risk of sharing wrong listing details, missing lead temperature, or forgetting a follow-up note.
+## Key Features
 
-EstatePilot compresses that workflow to seconds while keeping the final decision with the consultant.
+- **3-Panel Consultant Workbench**:
+  - **Messages Panel** (`MessagePanel`): Displays inbound customer messages and flags cooling leads via `detectDriftAlerts` (`lastContactDays > 2` and `sentimentSignal === "fading"`).
+  - **Agent Workbench & Trace** (`AgentChat`, `AlternativesPanel`, `ApprovalButtons`, `TracePanel`): Streams live agent execution steps, displays alternative available listings, and lets the consultant edit, approve, or regenerate drafts.
+  - **Property & Insights Inspector** (`PropertyCard`, `LeadScore`, `InsightsPanel`): Shows matched property metadata, rule-based lead temperature (`HOT` / `WARM` / `COLD`), proactive alerts, and an on-demand LLM manager summary.
+- **Intent-Routed Declarative Workflows**: Extracts structured JSON intent (`availability`, `pricing`, `viewing`, `application_status`, `general`) via `extractIntent` and runs the corresponding workflow through `workflowRunner`.
+- **Listing-Faithful Self-Critique**: In the `viewing` workflow (used for `viewing` and `availability` intents), a dedicated `self-critique` LLM step and `merge` step validate the generated draft against matched property data so unverified property details are not fabricated.
+- **Human-in-the-Loop Approval Gate**: `approvalGate` manages `idle` -> `pending` -> `approved` | `edited` | `regenerated` transitions; approving a draft automatically runs `createFollowUp` to produce a two-sentence CRM note.
+- **Morning Briefing & Proactive Engine**:
+  - `generateBriefing` produces 3-4 priority bullets on app load from message and listing metrics (`MorningBriefing`).
+  - `startProactiveEngine` checks every 30 seconds for aging `pending`/`approved` leads (>= 2 minutes) and repeat senders (>= 2 processed messages).
+- **Multi-Provider LLM Support**: Switches between Anthropic, OpenAI, Google Gemini, OpenRouter, and local Ollama via `VITE_LLM_PROVIDER`.
 
-## Solution
+## Tech Stack
 
-EstatePilot:
-
-- Analyses the customer message, finds the property, and infers lead temperature
-- Produces a reply draft for consultant review
-- After approval, creates a CRM-style follow-up note
-- Never invents property details — it only works from real (mock) listing data
-
-## Project status (May 2026)
-
-This repo is a **working Vite + React + TypeScript prototype**. Major shipped pieces:
-
-| Area | Status |
-|------|--------|
-| 3-panel UI (messages / workbench + trace / property + insights) | Done |
-| `runAgent` flow: intent (LLM JSON) → plan → tool chain → draft → optional self-review | Done |
-| Intent router (`router.ts`): `viewing` / `availability` → full pipeline; `pricing` → no availability check or self-critique; `application_status` → draft only; default → `general` plan | Done |
-| Tool registry: `searchListings`, `checkAvailability`, `scoreLead`, `draftReply`, `createFollowUp` | Done |
-| Approval gate: pending → approve / edit / regenerate; after approve, `createFollowUp` runs | Done |
-| Multi-provider LLM (`llmClient`): Anthropic, OpenAI, Gemini, OpenRouter, Ollama | Done |
-| Proactive engine (30s): aging for pending/approved leads + repeat-contact insights | Done |
-| Morning briefing modal (`MorningBriefing` + `generateBriefing`) — LLM-generated 3–4 priority bullets on load | Done |
-| Secondary listings (`searchListings` alternatives + `AlternativesPanel`) | Done |
-| Lead drift badge (`detectLeadDrift` — long gap since contact + `fading` sentiment → “Cooling”) | Done |
-| Vitest: integration tests under `src/test/integration` — `callLLM` may hit the real provider from `.env` | Done |
-| Cursor skill drafts (`skills/ai-implementation-mode`, `skills/project-manager-mode`) | Done (documentation) |
-
-Not built yet (aligned with **Future Improvements** below): real CRM / WhatsApp, live data feeds, evaluation harness, calendar booking, multi-agent roles.
-
-## Live Demo Flow
-
-What you see step by step:
-
-1. On first load, an optional **morning briefing** card appears; you can dismiss it
-2. Click a customer message in the left panel (cooling leads show a **Cooling** badge)
-3. In the centre, the agent trace updates live: Intent extracted → Property matched (or skipped) → Availability / Lead scoring (may be skipped per plan) → Draft → Self-review (per plan)
-4. Before approval, an **alternative listings** list appears under the matched property
-5. The right panel shows the matched property and a HOT/WARM/COLD badge
-6. The draft reply is editable in a textarea
-7. Choose Approve, Edit & Send, or Regenerate
-8. After Approve, a CRM note is created automatically; the Insights panel can generate a manager summary
+- **Frontend**: React 18, TypeScript, Vite, Tailwind CSS
+- **Testing**: Vitest, React Testing Library, jsdom
+- **LLM Integration**: Direct browser `fetch` client (`src/lib/llmClient.ts`) supporting Anthropic, OpenAI, Gemini, OpenRouter, and Ollama
+- **Data**: Local mock listings (`src/data/mockListings.json`) and customer messages (`src/data/mockMessages.ts`)
 
 ## Architecture
 
 ```text
 Customer Message
-      ↓
- agentController
-      ↓
- llmClient (anthropic | openai | gemini | openrouter | ollama)
-      ↓
-┌─────────────────────────────┐
-│  searchListings             │  ← mock JSON
-│  checkAvailability          │  ← property status
-│  scoreLead                  │  ← HOT/WARM/COLD
-│  draftReply ──→ LLM API     │  ← reply draft
-└─────────────────────────────┘
-      ↓
- approvalGate (pending → approved | edited | regenerated)
-      ↓
- createFollowUp ──→ LLM API  ← CRM note
+      │
+      ▼
+agentController.runAgent()
+  ├── extractIntent() ──► llmClient
+  └── getWorkflow(intent_type) ──► workflowRunner
+        │
+        ├── viewing   (viewing / availability): searchListings -> checkAvailability? -> scoreLead -> draft-reply -> self-critique -> merge
+        ├── pricing   (pricing):                searchListings -> scoreLead -> draft-reply
+        ├── status    (application_status):     draft-reply
+        └── general   (general / fallback):     searchListings -> checkAvailability? -> scoreLead -> draft-reply
+      │
+      ▼
+approvalGate (pending -> approved | edited | regenerated)
+      │
+      └── on approve ──► createFollowUp ──► llmClient (CRM note)
 ```
 
-The UI never calls provider APIs directly. It sends selected customer messages into `agentController`, receives live trace updates, then routes approval actions through `approvalGate`. All provider traffic goes through `llmClient`, which switches between Anthropic, OpenAI, Gemini, OpenRouter, and Ollama based on `VITE_LLM_PROVIDER`.
+### Tool Registry
 
-## Tool System
+`src/agent/toolRegistry.ts` registers five tools invoked by workflow steps and the approval gate:
 
-Each tool has a single responsibility and can be invoked independently. `toolRegistry` dispatches by name to the implementation. This pattern was adapted from the tool registry architecture in my OrionCli project.
+- `searchListings`: Matches `mockListings.json` against extracted `city`, `pet`, `furnished`, `bedrooms`, and `property_keywords`, returning a `primary` match and up to three `available` `alternatives`.
+- `checkAvailability`: Returns property `status` and `viewing_slots` for a matched property ID.
+- `scoreLead`: Computes a rule-based `HOT` / `WARM` / `COLD` score and signal list from intent and message keywords.
+- `draftReply`: Prompts the configured LLM to draft a listing-faithful customer reply.
+- `createFollowUp`: Prompts the configured LLM to generate a two-sentence CRM follow-up note after approval.
 
-**Five registered tools** (used in the agent loop):
+Outside the registry, `generateBriefing` generates startup priorities and `detectDriftAlerts` flags fading leads.
 
-- `searchListings`: Finds the best property match in `mockListings.json` using city, pet, furnished, and bedroom signals from intent; returns a primary match plus `alternatives`
-- `checkAvailability`: Returns property status and viewing slot information
-- `scoreLead`: Produces a HOT/WARM/COLD score from message signals
-- `draftReply`: Uses the selected LLM provider to produce a short, listing-faithful reply draft
-- `createFollowUp`: Uses the selected LLM provider to produce a two-sentence CRM follow-up note
+## Project Structure
 
-Outside the registry: `generateBriefing` — on app load, uses the LLM with `mockMessages` and listing metrics to produce short priority bullets (shown in `MorningBriefing`).
+```text
+.
+├── index.html
+├── package.json
+├── vite.config.ts
+├── vitest.config.ts
+├── .env.example
+└── src/
+    ├── App.tsx                     # Main 3-panel workspace and state orchestration
+    ├── agent/
+    │   ├── agentController.ts      # Intent extraction, self-review helpers, runAgent entry point
+    │   ├── approvalGate.ts         # Approval state transitions and CRM follow-up trigger
+    │   ├── proactiveEngine.ts      # 30s background interval for aging and repeat-contact alerts
+    │   ├── toolRegistry.ts         # Central registry for agent tools
+    │   ├── workflowRunner.ts       # Executor for tool, llm, conditional, and merge steps
+    │   ├── workflowTypes.ts        # Declarative workflow step type definitions
+    │   └── workflows/              # Intent-specific workflow definitions (viewing, pricing, status, general)
+    ├── components/                 # UI panels, cards, trace view, approval controls, modal
+    ├── data/                       # Mock property listings (JSON) and customer messages (TS)
+    ├── lib/llmClient.ts            # Multi-provider LLM HTTP client
+    ├── prompts/                    # Markdown system prompts loaded by workflowRunner
+    ├── tools/                      # Individual tool implementations + briefing & drift detection
+    ├── types/index.ts              # Shared domain interfaces
+    └── test/
+        ├── setup.ts                # Vitest setup with mocked fetch/env for non-integration runs
+        └── integration/            # Integration test suites
+```
 
-## Chain of Thought & Self-Critique
+## Getting Started
 
-EstatePilot uses a two-stage reasoning pattern:
+### Prerequisites
 
-1. **Intent extraction:** A “think step by step” style system prompt analyses customer intent as JSON; reasoning appears in the trace when the model returns it.
-2. **Self-critique:** When `needsSelfCritique` is `true` in the `router.ts` plan (currently the `full` route for `viewing` / `availability`), a separate LLM call reviews the draft after generation. If issues are found, the draft is auto-corrected and the trace logs “auto-corrected”. Other intent routes skip this step.
+- Node.js (v18+ recommended) and npm
 
-## Proactive Engine
-
-Runs in the background every 30 seconds. A **lead aging** rule flags pending or approved items that have been waiting 2+ minutes. A **repeat contact** rule emits an insight when the same customer has 2+ processed messages.
-
-The Insights panel sits in the right column (collapsible). From there you can generate a manager summary, sent through `llmClient` to the configured provider.
-
-## Multi-Provider LLM Support
-
-Set `VITE_LLM_PROVIDER` in `.env` to `anthropic`, `openai`, `gemini`, `openrouter`, or `ollama`. Ollama runs locally and does not require internet for the model call itself.
-
-| Provider | Env var | Notes |
-|---|---|---|
-| anthropic | `VITE_ANTHROPIC_API_KEY` | Default |
-| openai | `VITE_OPENAI_API_KEY` | gpt-4o |
-| gemini | `VITE_GEMINI_API_KEY` + `VITE_GEMINI_MODEL` | gemini-2.0-flash default |
-| openrouter | `VITE_OPENROUTER_API_KEY` + `VITE_OPENROUTER_MODEL` | 100+ models, mistral-7b default |
-| ollama | `VITE_OLLAMA_BASE_URL` + `VITE_OLLAMA_MODEL` | Local, no cloud API |
+### Installation
 
 ```bash
-VITE_LLM_PROVIDER=anthropic
-VITE_ANTHROPIC_API_KEY=sk-...
-VITE_OPENAI_API_KEY=
-VITE_GEMINI_API_KEY=
-VITE_GEMINI_MODEL=gemini-2.0-flash
-VITE_OPENROUTER_API_KEY=
-VITE_OPENROUTER_MODEL=mistralai/mistral-7b-instruct
-VITE_OLLAMA_BASE_URL=http://localhost:11434
-VITE_OLLAMA_MODEL=llama3.2
+git clone https://github.com/caglarkc/estate-agent.git
+cd estate-agent
+npm install
 ```
 
-## Approval Gate
+### Configuration
 
-State machine: `idle → pending → approved | edited | regenerated`
+Copy `.env.example` to `.env` and configure your chosen LLM provider:
 
-Calling `approve` runs `createFollowUp` and writes the CRM note into state. `edit` treats the latest textarea content as the sent reply. `regenerate` clears draft and trace and starts a new agent run for the selected message.
+```bash
+cp .env.example .env
+```
 
-This design was adapted from the approval gate in my ARCHON project.
+Available environment variables (`src/lib/llmClient.ts`):
 
-## Safety Design
+| Variable | Default | Description |
+|---|---|---|
+| `VITE_LLM_PROVIDER` | `anthropic` | Provider to use: `anthropic`, `openai`, `gemini`, `openrouter`, or `ollama` |
+| `VITE_ANTHROPIC_API_KEY` | — | Anthropic API key (`claude-sonnet-4-20250514`) |
+| `VITE_OPENAI_API_KEY` | — | OpenAI API key (`gpt-4o`) |
+| `VITE_GEMINI_API_KEY` | — | Google Gemini API key |
+| `VITE_GEMINI_MODEL` | `gemini-2.0-flash` | Gemini model ID |
+| `VITE_OPENROUTER_API_KEY` | — | OpenRouter API key |
+| `VITE_OPENROUTER_MODEL` | `mistralai/mistral-7b-instruct` | OpenRouter model ID |
+| `VITE_OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama base URL |
+| `VITE_OLLAMA_MODEL` | `llama3.2` | Local Ollama model name |
 
-- The assistant does not invent property details; that constraint is enforced at the system prompt level
-- The consultant always has the final say — human-in-the-loop is mandatory
-- Read-only retrieval: the agent does not create listing data; it only reads mock JSON
-- The trace panel provides an audit trail of which tools ran and in what order
+### Running the App
 
-Inspired by the safety architecture in my Sentinel project.
-
-## Success Metrics
-
-- Time per message: manual 5–10 min → with AI assist, target under 30 seconds
-- Draft quality: faithful to listing data, no fabrication
-- Lead temperature: rule-based and explainable
-- Consultant approval: required for every outbound path; no bypass
-
-## What I Reused From My Existing Projects
-
-> This prototype was built by directly adapting patterns from my existing agentic projects:
-
-| Project | What I Reused |
-|---|---|
-| **NookSpace** | 3-panel workspace layout, tool trace visibility, selected-session state management, and the left-context / center-workbench / right-inspector interaction model |
-| **OrionCli** | Tool registry pattern, agent loop architecture, approval controls, skill-driven implementation workflow, and name-based tool dispatch |
-| **ARCHON** | Approval gate state machine, planner→worker→validator pipeline thinking, stateful execution boundaries, and explicit pending/approved/regenerated transitions |
-| **Sentinel** | Read-only data access pattern, audit trail via trace, “do not invent” system prompt design, and human approval before externally meaningful actions |
-| **Argus** | Edge-case thinking, success metric design, evaluation approach, and clear separation between observable signals and inferred outcomes |
-
-> Rather than building from scratch, I adapted proven patterns to a new domain in ~5 hours.
+```bash
+npm run dev       # Start Vite dev server (default: http://localhost:5173)
+npm run build     # Type-check with tsc -b and build production bundle
+npm run preview   # Preview production build locally
+```
 
 ## Testing
 
 ```bash
-npm test                 # Vitest — full suite
-npm run test:integration # Only src/test/integration
+npm test                 # Run Vitest suite once
+npm run test:integration # Run integration tests under src/test/integration
+npm run test:watch       # Run Vitest in watch mode
+npm run test:ui          # Open Vitest UI
 ```
 
-For non-integration runs, `src/test/setup.ts` mocks `fetch` and `import.meta.env`. When you run the **integration** folder, real `VITE_*` values are used and `callLLM` tests may call the network. Slow providers or missing keys can cause errors or timeouts; per-test timeouts are raised where needed for live calls.
+For standard (non-integration) test runs, `src/test/setup.ts` mocks `globalThis.fetch` and `import.meta.env` unless `VITE_LLM_PROVIDER` is set to `gemini`. Running `npm run test:integration` uses the provider credentials configured in `.env` and may make live network calls to your LLM provider.
 
-## How to Run
+## License
 
-1. Clone the repo or open the project directory:
-
-   ```bash
-   cd estate-agent
-   ```
-
-2. Install dependencies:
-
-   ```bash
-   npm install
-   ```
-
-3. Copy the environment example:
-
-   ```bash
-   cp .env.example .env
-   ```
-
-4. Add your provider settings to `.env`:
-
-   ```bash
-   VITE_LLM_PROVIDER=anthropic
-   VITE_ANTHROPIC_API_KEY=sk-...
-   ```
-
-5. Start the dev server:
-
-   ```bash
-   npm run dev
-   ```
-
-6. Open the app:
-
-   ```text
-   http://localhost:5173
-   ```
-
-   Then select a message from the left panel.
-
-## Future Improvements
-
-- Real CRM integration via HubSpot API or Salesforce API
-- WhatsApp Business API integration for live inbound message ingestion
-- Better evaluation harness for lead scoring and no-invention checks
-- Calendar-aware viewing slot booking
-- Role-based team inbox for multiple estate agents
-
-
+Licensed under the [Apache License 2.0](LICENSE).
